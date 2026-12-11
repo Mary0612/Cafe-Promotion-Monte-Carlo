@@ -1,0 +1,551 @@
+---
+title: "Final"
+author: "Business Analytics Using Simulation"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+    fig-width: 10
+    fig-height: 5.5
+execute:
+  warning: false
+  message: false
+  cache: false
+---
+
+# 
+```{r}
+library(tidyverse)
+library(readxl)
+library(lubridate)
+set.seed(2026)
+
+pos_data <- read_excel("clean_1208.xlsx") |>
+  mutate(
+    cost = price * 0.5
+  )
+
+n_sims <- 100
+T_days <- 365
+
+
+# 定義 PERT 分佈隨機抽樣函數 (a = 最小值, m = 最可能值, b = 最大值, lambda = 預設形狀參數 4)
+rpert <- function(n, a, m, b, lambda = 4) {
+  if (a == b) return(rep(a, n))
+  mu <- (a + lambda * m + b) / (lambda + 2)
+  alpha1 <- ((mu - a) * (2 * m - a - b)) / ((m - mu) * (b - a))
+  alpha2 <- (alpha1 * (b - mu)) / (mu - a)
+  if (is.na(alpha1) || is.nan(alpha1) || alpha1 <= 0) {
+    alpha1 <- 1 + lambda / 2
+    alpha2 <- 1 + lambda / 2
+  }
+  a + rbeta(n, alpha1, alpha2) * (b - a)
+}
+
+
+s1_data <- pos_data |>
+  filter(segment_item == "S1") |>
+  mutate(
+    is_b5g1_clean = coalesce(as.logical(is_b5g1), FALSE)
+  )
+
+s2_data <- pos_data |>
+  filter(segment_item == "S2")
+
+s3_data <- pos_data |>
+  filter(segment_item == "S3")
+
+s4_data <- pos_data |>
+  filter(segment_item == "S4")
+
+C_S1 <- sum(s1_data$cost, na.rm = TRUE) / sum(s1_data$sales, na.rm = TRUE)
+C_S2 <- sum(s2_data$cost, na.rm = TRUE) / sum(s2_data$sales, na.rm = TRUE)
+C_S3 <- sum(s3_data$cost, na.rm = TRUE) / sum(s3_data$sales, na.rm = TRUE)
+C_S4 <- sum(s4_data$cost, na.rm = TRUE) / sum(s4_data$sales, na.rm = TRUE)
+
+```
+
+
+# Strategy A 
+```{r}
+D_A <- 5
+
+total_cups_s1 <- nrow(s1_data)
+
+non_b5g1_L_cups <- s1_data |>
+  filter(!is_b5g1_clean, size == "L") |>
+  nrow()
+
+non_b5g1_M_cups <- s1_data |>
+  filter(!is_b5g1_clean, size == "M") |>
+  nrow()
+
+E_S1 <- non_b5g1_L_cups / total_cups_s1
+M_S1 <- non_b5g1_M_cups / total_cups_s1
+
+
+avg_price_L <- s1_data |>
+  filter(size == "L") |>
+  summarise(mean_price = mean(price, na.rm = TRUE)) |>
+  pull(mean_price)
+
+avg_price_M <- s1_data |>
+  filter(size == "M") |>
+  summarise(mean_price = mean(price, na.rm = TRUE)) |>
+  pull(mean_price)
+
+Delta_P <- avg_price_L - avg_price_M
+```
+
+```{r}
+pos_clean <- pos_data |>
+  mutate(
+    date = as.Date(time),
+    weekday = factor(
+      day,
+      levels = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    ),
+    is_holiday = as.logical(is_holiday)
+  )
+
+pos_clean
+
+all_days <- pos_clean |>
+  distinct(date, weekday, is_holiday)
+
+# 計算每日 S1 數據（杯數 N_S1, 單杯基準實際營收 P_S1）
+daily_s1 <- pos_clean |>
+  filter(segment_item == "S1") |>
+  group_by(date) |>
+  summarise(
+    N_S1 = n(),
+    P_S1 = sum(sales, na.rm = TRUE) / N_S1,
+    .groups = "drop"
+  )
+
+# 計算每日 S2, S3, S4 基準實際營收
+daily_others <- pos_clean |>
+  filter(segment_item %in% c("S2", "S3", "S4")) |>
+  group_by(date, segment_item) |>
+  summarise(rev = sum(sales, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = segment_item, values_from = rev, values_fill = 0, names_prefix = "Rev_")
+
+# 合併成完整的「每日基礎生意總表」（無交易日補 0）
+daily_history <- all_days |>
+  left_join(daily_s1, by = "date") |>
+  left_join(daily_others, by = "date") |>
+  mutate(
+    N_S1 = if_else(is_holiday, 0L, coalesce(N_S1, 0L)),
+    P_S1 = if_else(is_holiday | N_S1 == 0, 0, coalesce(P_S1, 0)),
+    Rev_S2 = coalesce(Rev_S2, 0),
+    Rev_S3 = coalesce(Rev_S3, 0),
+    Rev_S4 = coalesce(Rev_S4, 0),
+    GP_others = Rev_S2 * (1 - C_S2) + Rev_S3 * (1 - C_S3) + Rev_S4 * (1 - C_S4)
+  ) |>
+  arrange(date)
+
+head(daily_history)
+
+strata_pools_A <- daily_history %>%
+  group_by(weekday) %>%
+  group_split()
+
+strata_keys_A <- daily_history %>%
+  group_by(weekday) %>%
+  group_keys()
+
+future_calendar <- daily_history %>%
+  tail(T_days) %>%
+  select(weekday)
+
+day_pool_idx_A <- future_calendar %>%
+  left_join(strata_keys_A %>% mutate(pool_id = row_number()), by = "weekday") %>%
+  pull(pool_id)
+
+sim_results <- tibble(
+  sim_id = 1:n_sims,
+  Base_Total_Rev = numeric(n_sims),
+  Base_Total_GP  = numeric(n_sims),
+  StratA_Total_Rev = numeric(n_sims),
+  StratA_Total_GP  = numeric(n_sims),
+  S1_Incremental_GP = numeric(n_sims),
+  U_A = numeric(n_sims)
+)
+
+```
+
+```{r}
+for (r in 1:n_sims) {
+  U_A <- rpert(1, a = 0.04, m = 0.15, b = 0.31)
+  L_A <- M_S1 * U_A
+  sampled_rows <- map_dfr(day_pool_idx_A, function(pid) {
+    pool <- strata_pools_A[[pid]]
+    pool[sample.int(nrow(pool), size = 1), ]
+  })
+  
+N_S1_t <- sampled_rows$N_S1
+P_S1_t <- sampled_rows$P_S1
+Rev_others_t <- sampled_rows$Rev_S2 + sampled_rows$Rev_S3 + sampled_rows$Rev_S4
+GP_others_t  <- sampled_rows$GP_others
+  
+base_s1_rev <- N_S1_t * P_S1_t
+base_s1_gp  <- base_s1_rev * (1 - C_S1)
+  
+sim_results$Base_Total_Rev[r] <- sum(base_s1_rev + Rev_others_t)
+sim_results$Base_Total_GP[r]  <- sum(base_s1_gp + GP_others_t)
+  
+
+# S1 基準營收 = 原本營收 + 轉換的營收
+s1_rev_A <- N_S1_t * P_S1_t + N_S1_t * L_A * Delta_P
+  
+# S1 促銷折扣總額 = N_S1,t * min(1, E_S1 + L_A) * D_A
+s1_disc_A <- N_S1_t * (E_S1 + L_A) * D_A
+  
+# S1 Gross Profit
+s1_gp_A <- s1_rev_A - s1_disc_A - (s1_rev_A * C_S1)
+  
+#記錄 S1 淨增加毛利，並加總 S2~S4 得到全店總營收與總毛利
+sim_results$U_A[r] <- U_A
+sim_results$S1_Incremental_GP[r] <- sum(s1_gp_A - base_s1_gp)
+sim_results$StratA_Total_Rev[r]  <- sum((s1_rev_A - s1_disc_A) + Rev_others_t)
+sim_results$StratA_Total_GP[r]   <- sum(s1_gp_A + GP_others_t)
+}
+```
+
+# Strategy B
+```{r}
+# 折扣比例
+R_B <- 0.10        
+
+s2_raw <- pos_data %>%
+  filter(segment_item == "S2") %>%
+  mutate(
+    is_b5g1_clean = coalesce(as.logical(is_b5g1), FALSE),
+    is_pair_clean = coalesce(as.logical(is_pair), FALSE), 
+    is_holiday_clean = coalesce(as.logical(is_holiday), FALSE),
+    is_weekday_s2 = !(day %in% c("Saturday", "Sunday")) & !is_holiday_clean
+  )
+
+# 計算 S2 總杯數
+total_s2_cups <- nrow(s2_raw)
+
+C_S2 <- sum(s2_raw$cost, na.rm = TRUE) / sum(s2_raw$sales, na.rm = TRUE)
+
+s2_non_b5g1 <- s2_raw %>%
+  filter(!is_b5g1_clean)
+
+# 同品項兩杯組數
+paired_sets <- sum(s2_non_b5g1$is_pair_clean) / 2
+E_S2 <- paired_sets / total_s2_cups
+
+# 未成對落單杯數
+single_cups_df <- s2_non_b5g1 %>%
+  filter(!is_pair_clean)
+
+M_S2 <- nrow(single_cups_df) / total_s2_cups
+
+# 落單品項平均原價
+S_S2 <- mean(single_cups_df$price, na.rm = TRUE)
+
+
+daily_s2 <- pos_clean %>%
+  filter(segment_item == "S2") %>%
+  mutate(
+    # 判斷是否為平日（排除週六、週日與國定假日）
+    is_holiday_clean = coalesce(as.logical(is_holiday), FALSE),
+    is_weekday = !(day %in% c("Saturday", "Sunday")) & !is_holiday_clean,
+    
+    # 擷取結帳時間的「小時」
+    checkout_hour = hour(time), 
+    
+    # 定義 S2T：平日且結帳時間在 14:00 ~ 18:00
+    is_S2T = is_weekday & (checkout_hour >= 14 & checkout_hour < 18)
+  ) %>%
+  group_by(date) %>%
+  summarise(
+    # S2T（平日 14:00-18:00）
+    N_S2T  = sum(is_S2T, na.rm = TRUE),
+    P_S2T  = ifelse(N_S2T > 0, sum(sales[is_S2T], na.rm = TRUE) / N_S2T, 0),
+    
+    # S2NT（其他時段：平日非 14:00-18:00 + 假日全天）
+    N_S2NT = sum(!is_S2T, na.rm = TRUE),
+    P_S2NT = ifelse(N_S2NT > 0, sum(sales[!is_S2T], na.rm = TRUE) / N_S2NT, 0),
+    
+    .groups = "drop"
+  )
+
+# 計算每日 S1, S3, S4 基準實際營收
+daily_others_B <- pos_clean %>%
+  filter(segment_item %in% c("S1", "S3", "S4")) %>%
+  group_by(date, segment_item) %>%
+  summarise(rev = sum(sales, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = segment_item, values_from = rev, values_fill = 0, names_prefix = "Rev_")
+
+daily_history_B <- all_days %>%
+  left_join(daily_s2, by = "date") %>%
+  left_join(daily_others_B, by = "date") %>%
+  mutate(
+    N_S2T = coalesce(N_S2T, 0L),
+    N_S2NT = coalesce(N_S2NT, 0L),
+    P_S2T = if_else(N_S2T == 0, 0, coalesce(P_S2T, 0)),
+    P_S2NT = if_else(N_S2NT == 0, 0, coalesce(P_S2NT, 0)),
+    Rev_S1 = coalesce(Rev_S1, 0),
+    Rev_S3 = coalesce(Rev_S3, 0),
+    Rev_S4 = coalesce(Rev_S4, 0),
+    GP_others = Rev_S1 * (1 - C_S1) + Rev_S3 * (1 - C_S3) + Rev_S4 * (1 - C_S4)
+  ) %>%
+  arrange(date)
+
+
+# 建立「星期一到星期日」7 個籤筒
+strata_pools_B <- daily_history_B %>%
+  group_by(weekday) %>%
+  group_split()
+
+strata_keys_B <- daily_history_B %>%
+  group_by(weekday) %>%
+  group_keys()
+
+day_pool_idx_B <- future_calendar %>%
+  left_join(strata_keys_B %>% mutate(pool_id = row_number()), by = "weekday") %>%
+  pull(pool_id)
+
+sim_results_B <- tibble(
+  sim_id = 1:n_sims,
+  Base_Total_Rev = numeric(n_sims),
+  Base_Total_GP  = numeric(n_sims),
+  StratB_Total_Rev = numeric(n_sims),
+  StratB_Total_GP  = numeric(n_sims),
+  S2_Incremental_GP = numeric(n_sims),
+  U_B = numeric(n_sims)
+)
+
+for (r in 1:n_sims) {
+  U_B <- rpert(1, a = 0.029, m = 0.034, b = 0.041)
+  L_B <- M_S2 * U_B
+  eligible_pairs_share_B <- pmin(1, E_S2 + L_B)
+  sampled_rows <- map_dfr(day_pool_idx_B, function(pid) {
+    pool <- strata_pools_B[[pid]]
+    pool[sample.int(nrow(pool), size = 1), ]
+  })
+  
+N_S2T_t <- sampled_rows$N_S2T
+N_S2NT_t <- sampled_rows$N_S2NT
+P_S2T_t <- sampled_rows$P_S2T
+P_S2NT_t <- sampled_rows$P_S2NT
+Rev_others_t <- sampled_rows$Rev_S1 + sampled_rows$Rev_S3 + sampled_rows$Rev_S4
+GP_others_t  <- sampled_rows$GP_others
+  
+
+base_s2_rev <- N_S2T_t * P_S2T_t + N_S2NT_t * P_S2NT_t
+base_s2_gp  <- base_s2_rev * (1 - C_S2)
+  
+sim_results_B$Base_Total_Rev[r] <- sum(base_s2_rev + Rev_others_t)
+sim_results_B$Base_Total_GP[r]  <- sum(base_s2_gp + GP_others_t)
+  
+ 
+# S2 基準營收 = 原本營收 + 多買一杯的轉換營收
+s2_rev_B <- base_s2_rev + N_S2T_t * L_B * S_S2
+  
+# S2 促銷折扣總額 = N_S2,t * min(1, E_S2 + L_B) * R_B * S_S2
+s2_disc_B <- N_S2T_t * eligible_pairs_share_B * R_B * S_S2
+  
+# S2 Gross Profit
+s2_gp_B <- s2_rev_B - s2_disc_B - (s2_rev_B * C_S2)
+  
+
+sim_results_B$U_B[r] <- U_B
+sim_results_B$S2_Incremental_GP[r] <- sum(s2_gp_B - base_s2_gp)
+sim_results_B$StratB_Total_Rev[r]  <- sum((s2_rev_B - s2_disc_B) + Rev_others_t)
+sim_results_B$StratB_Total_GP[r]   <- sum(s2_gp_B + GP_others_t)
+}
+```
+
+
+# Strategy D
+```{r}
+# 折扣金額
+D_D <- 5          
+
+
+pos_clean_D <- pos_data |>
+  mutate(
+    is_b5g1_clean = coalesce(as.logical(is_b5g1), FALSE),
+    is_drip = (segment_item == "S4")
+  )
+
+# 計算分母：S1 總杯數 與 S2 總杯數
+total_cups_s1 <- pos_clean_D |> filter(S1 == 1) |> nrow()
+total_cups_s2 <- pos_clean_D |> filter(S2 == 1) |> nrow()
+
+# 依訂單彙整：計算每張訂單的 S1/S2 買五送一組數，以及該訂單買了幾包耳掛
+order_summary_D <- pos_clean_D |>
+  group_by(order) |>  
+  summarise(
+    has_S1_order = any(S1 == 1, na.rm = TRUE),
+    has_S2_order = any(S2 == 1, na.rm = TRUE),
+    
+    # 該訂單中 S1 與 S2 各自的「買五送一組數」
+    b5g1_sets_s1 = sum(segment_item == "S1" & is_b5g1_clean) / 6,
+    b5g1_sets_s2 = sum(segment_item == "S2" & is_b5g1_clean) / 6,
+    
+    # 該訂單總共購買的耳掛包數
+    drip_packs   = sum(is_drip),
+    .groups = "drop"
+  ) |>
+  mutate(
+    # 總買五送一組數
+    total_b5g1_sets = b5g1_sets_s1 + b5g1_sets_s2,
+    
+    # 一組買五送一最多配對 1 包耳掛（買兩包也只算抵扣一組）
+    matched_sets = pmin(total_b5g1_sets, drip_packs),
+    
+    # 尚未加購耳掛（仍有潛在加購空間）的買五送一組數
+    unmatched_sets = pmax(0, total_b5g1_sets - matched_sets),
+    
+    # 若同一筆訂單同時混有 S1 與 S2 的買五送一，依各自組數比例分攤未配對組數
+    unmatched_s1 = ifelse(total_b5g1_sets > 0, unmatched_sets * (b5g1_sets_s1 / total_b5g1_sets), 0),
+    unmatched_s2 = ifelse(total_b5g1_sets > 0, unmatched_sets * (b5g1_sets_s2 / total_b5g1_sets), 0)
+  )
+
+# 計算 M_S1_D 與 M_S2_D（買五送一但沒買耳掛的組數 / 總杯數）
+M_S1_D <- sum(order_summary_D$unmatched_s1, na.rm = TRUE) / total_cups_s1
+M_S2_D <- sum(order_summary_D$unmatched_s2, na.rm = TRUE) / total_cups_s2
+
+E_S1_D <- sum(ifelse(order_summary_D$total_b5g1_sets > 0, 
+                     order_summary_D$matched_sets * (order_summary_D$b5g1_sets_s1 / order_summary_D$total_b5g1_sets), 0)) / total_cups_s1
+E_S2_D <- sum(ifelse(order_summary_D$total_b5g1_sets > 0, 
+                     order_summary_D$matched_sets * (order_summary_D$b5g1_sets_s2 / order_summary_D$total_b5g1_sets), 0)) / total_cups_s2
+
+
+# 濾掛咖啡平均原價 (P_drip)：S4 中類別為「耳掛」的單包未折扣平均售價
+P_drip <- pos_clean %>%
+  filter(segment_item == "S4", category == "drip") %>%
+  summarise(mean_price = mean(price, na.rm = TRUE)) %>%
+  pull(mean_price)
+
+
+# 計算每日 S1, S2 交易筆數 (N_S1, N_S2) 與基準實際營收 
+daily_s1_s2 <- pos_clean %>%
+  filter(segment_item %in% c("S1", "S2")) %>%
+  group_by(date, segment_item) %>%
+  summarise(
+    orders = n_distinct(order),
+    rev = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = segment_item,
+    values_from = c(orders, rev),
+    values_fill = 0
+  )
+
+# 計算每日 S3 基準實際營收 
+daily_s3 <- pos_clean %>%
+  filter(segment_item == "S3") %>%
+  group_by(date) %>%
+  summarise(rev_S3 = sum(sales, na.rm = TRUE), .groups = "drop")
+
+# 計算每日 S4 交易筆數 (N_S4) 與單筆基準實際營收
+daily_s4 <- pos_clean %>%
+  filter(segment_item == "S4") %>%
+  group_by(date) %>%
+  summarise(
+    N_S4 = n_distinct(order),
+    P_S4 = sum(sales, na.rm = TRUE) / N_S4,
+    .groups = "drop"
+  )
+
+# 合併成完整的「每日基礎生意總表」
+daily_history_D <- all_days %>%
+  left_join(daily_s1_s2, by = "date") %>%
+  left_join(daily_s3, by = "date") %>%
+  left_join(daily_s4, by = "date") %>%
+  mutate(
+    N_S1 = coalesce(orders_S1, 0L),
+    N_S2 = coalesce(orders_S2, 0L),
+    N_S4 = coalesce(N_S4, 0L),
+    P_S4 = if_else(N_S4 == 0, 0, coalesce(P_S4, 0)),
+    Rev_S1 = coalesce(rev_S1, 0),
+    Rev_S2 = coalesce(rev_S2, 0),
+    Rev_S3 = coalesce(rev_S3, 0),
+    GP_S1_S2_S3 = Rev_S1 * (1 - C_S1) + Rev_S2 * (1 - C_S2) + Rev_S3 * (1 - C_S3)
+  ) %>%
+  arrange(date)
+
+
+# 建立「星期一到星期日」7 個籤筒
+strata_pools_D <- daily_history_D %>%
+  group_by(weekday) %>%
+  group_split()
+
+strata_keys_D <- daily_history_D %>%
+  group_by(weekday) %>%
+  group_keys()
+
+day_pool_idx_D <- future_calendar %>%
+  left_join(strata_keys_D %>% mutate(pool_id = row_number()), by = "weekday") %>%
+  pull(pool_id)
+
+sim_results_D <- tibble(
+  sim_id = 1:n_sims,
+  Base_Total_Rev = numeric(n_sims),
+  Base_Total_GP  = numeric(n_sims),
+  StratD_Total_Rev = numeric(n_sims),
+  StratD_Total_GP  = numeric(n_sims),
+  S4_Incremental_GP = numeric(n_sims),
+  U_S1_D = numeric(n_sims),
+  U_S2_D = numeric(n_sims)
+)
+
+for (r in 1:n_sims) {
+  U_S1_D <- rpert(1, a = 0.00075, m = 0.00079, b = 0.00084)
+  U_S2_D <- rpert(1, a = 0.00074, m = 0.00078, b = 0.00083)
+  sampled_rows <- map_dfr(day_pool_idx_D, function(pid) {
+    pool <- strata_pools_D[[pid]]
+    pool[sample.int(nrow(pool), size = 1), ]
+  })
+  
+  N_S1_t <- sampled_rows$N_S1
+  N_S2_t <- sampled_rows$N_S2
+  N_S4_t <- sampled_rows$N_S4
+  P_S4_t <- sampled_rows$P_S4
+  
+  Rev_S123_t <- sampled_rows$Rev_S1 + sampled_rows$Rev_S2 + sampled_rows$Rev_S3
+  GP_S123_t  <- sampled_rows$GP_S1_S2_S3
+  
+ 
+base_s4_rev <- N_S4_t * P_S4_t
+base_s4_gp  <- base_s4_rev * (1 - C_S4)
+  
+sim_results_D$Base_Total_Rev[r] <- sum(base_s4_rev + Rev_S123_t)
+sim_results_D$Base_Total_GP[r]  <- sum(base_s4_gp + GP_S123_t)
+  
+
+L_S1_D <- M_S1_D * U_S1_D
+L_S2_D <- M_S2_D * U_S2_D
+
+# Q_D: 轉換的人
+Q_D <- N_S1_t * L_S1_D + N_S2_t * L_S2_D
+
+# S4 總營收 (基準營收) = 原本營收 + 轉換的營收
+s4_rev_D <- (N_S4_t * P_S4_t) + Q_D * P_drip
+  
+s4_disc_D <- (E_S1_D * N_S1_t + E_S2_D * N_S2_t + Q_D) * D_D
+  
+# S4 Gross Profit = S4總營收 - S4促銷折扣總額 - S4總營收 * C_S4
+s4_gp_D <- s4_rev_D - s4_disc_D - (s4_rev_D * C_S4)
+  
+# 記錄 S4 淨增毛利，並加總 S1, S2, S3 在 Baseline 下的 Gross Profit
+  sim_results_D$U_S1_D[r] <- U_S1_D
+  sim_results_D$U_S2_D[r] <- U_S2_D
+  sim_results_D$S4_Incremental_GP[r] <- sum(s4_gp_D - base_s4_gp)
+  sim_results_D$StratD_Total_Rev[r]  <- sum((s4_rev_D - s4_disc_D) + Rev_S123_t)
+  sim_results_D$StratD_Total_GP[r]   <- sum(s4_gp_D + GP_S123_t)
+}
+
+```
