@@ -47,7 +47,7 @@ SUFFIX <- "original"
 pos_data <- read_excel("clean_1208.xlsx") |>
   mutate(cost = price * COST_RATIO)
 
-n_sims <- 10000
+n_sims <- 5000
 T_days <- 365
 
 # 定義 PERT 分佈隨機抽樣函數 (a = 最小值, m = 最可能值, b = 最大值, lambda = 預設形狀參數 4)
@@ -440,7 +440,7 @@ make_boxplot <- function(df, title_str, x_str, filename, amount) {
     )
   
   ggsave(
-    filename = paste0("BoxPlot_", filename, "(", SUFFIX, ").png"),
+    filename = paste0("boxplot_", filename, "(", SUFFIX, ").png"),
     plot = p,
     width = 8,
     height = 4.5,
